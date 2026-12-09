@@ -1,0 +1,12 @@
+services:
+  assessor-fidus:
+    build: .
+    container_name: assessor-fidus-whatsapp
+    restart: unless-stopped
+    ports:
+      - "${PORT:-3000}:3000"
+    env_file:
+      - .env
+    environment:
+      NODE_ENV: production
+      TZ: ${TIMEZONE:-America/Sao_Paulo}
