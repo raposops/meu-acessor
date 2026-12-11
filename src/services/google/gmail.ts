@@ -342,6 +342,99 @@ export async function deleteOrTrashEmail(params: {
   };
 }
 
+/**
+ * Busca até maxResults (padrão 100) IDs de e-mails por query Gmail + prévia dos primeiros itens.
+ */
+export async function searchEmailsForBulkAction(params: {
+  query: string;
+  maxResults?: number;
+}): Promise<{
+  totalFound: number;
+  messageIds: string[];
+  sample: Array<{ id: string; from: string; subject: string; date: string }>;
+}> {
+  const auth = await getAuthenticatedGoogleClient();
+  const gmail = google.gmail({ version: 'v1', auth });
+
+  const limit = Math.min(Math.max(params.maxResults ?? 100, 1), 100);
+  const listResp = await gmail.users.messages.list({
+    userId: 'me',
+    q: params.query.trim(),
+    maxResults: limit,
+  });
+
+  const ids = (listResp.data.messages ?? [])
+    .map((m) => m.id)
+    .filter((id): id is string => Boolean(id));
+
+  const sampleIds = ids.slice(0, 6);
+  const sample = await Promise.all(
+    sampleIds.map(async (id) => {
+      const msg = await gmail.users.messages.get({
+        userId: 'me',
+        id,
+        format: 'metadata',
+        metadataHeaders: ['From', 'Subject', 'Date'],
+      });
+      const headers = msg.data.payload?.headers;
+      return {
+        id,
+        from: getHeader(headers, 'From'),
+        subject: getHeader(headers, 'Subject') || '(Sem assunto)',
+        date: getHeader(headers, 'Date'),
+      };
+    })
+  );
+
+  return {
+    totalFound: ids.length,
+    messageIds: ids,
+    sample,
+  };
+}
+
+/**
+ * Move vários e-mails para a lixeira (ou exclui permanentemente) em lote com 1 chamada na Gmail API.
+ */
+export async function bulkDeleteOrTrashEmails(params: {
+  messageIds: string[];
+  permanent?: boolean;
+}): Promise<{ count: number; permanent: boolean }> {
+  const uniqueIds = Array.from(new Set(params.messageIds.filter(Boolean)));
+  if (uniqueIds.length === 0) {
+    return { count: 0, permanent: Boolean(params.permanent) };
+  }
+
+  const auth = await getAuthenticatedGoogleClient();
+  const gmail = google.gmail({ version: 'v1', auth });
+
+  // Gmail API batchModify / batchDelete aceita até 1000 IDs por chamada
+  const chunkSize = 500;
+  for (let i = 0; i < uniqueIds.length; i += chunkSize) {
+    const chunk = uniqueIds.slice(i, i + chunkSize);
+    if (params.permanent) {
+      await gmail.users.messages.batchDelete({
+        userId: 'me',
+        requestBody: { ids: chunk },
+      });
+    } else {
+      await gmail.users.messages.batchModify({
+        userId: 'me',
+        requestBody: {
+          ids: chunk,
+          addLabelIds: ['TRASH'],
+          removeLabelIds: ['INBOX', 'UNREAD'],
+        },
+      });
+    }
+  }
+
+  return {
+    count: uniqueIds.length,
+    permanent: Boolean(params.permanent),
+  };
+}
+
 export async function markEmailAsRead(messageId: string): Promise<{ messageId: string }> {
   const auth = await getAuthenticatedGoogleClient();
   const gmail = google.gmail({ version: 'v1', auth });

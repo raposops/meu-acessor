@@ -7,6 +7,7 @@ import {
 } from '../services/whatsapp/evolution.js';
 import {
   hasProcessedMessage,
+  recordAuditLog,
   saveConversationMessage,
 } from '../services/supabase/repositories.js';
 import { tryHandleDirectConfirmation } from '../services/confirmations.js';
@@ -172,11 +173,35 @@ async function processIncomingMessage(msg: ParsedEvolutionMessage): Promise<void
       mediaType: 'text',
     });
   } catch (err) {
-    logger.error({ err, messageId: msg.messageId, senderPhone: msg.senderPhone }, 'Erro ao processar mensagem WhatsApp');
-    const safeError =
-      err instanceof Error && err.message.includes('Conta Google ainda não conectada')
-        ? `⚠️ ${err.message}`
-        : '⚠️ Tive um problema técnico ao processar seu pedido agora. Pode tentar novamente em alguns instantes?';
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    logger.error(
+      { err, messageId: msg.messageId, senderPhone: msg.senderPhone },
+      'Erro ao processar mensagem WhatsApp'
+    );
+
+    await recordAuditLog({
+      phoneNumber: msg.senderPhone,
+      toolName: 'agent_runtime',
+      argumentsObj: { messageId: msg.messageId, mediaType: msg.mediaType },
+      status: 'error',
+      resultSummary: rawMsg.slice(0, 900),
+    });
+
+    let safeError =
+      '⚠️ Tive um problema técnico ao processar seu pedido agora. Pode tentar novamente em alguns instantes?';
+
+    if (rawMsg.includes('Conta Google ainda não conectada')) {
+      safeError = `⚠️ ${rawMsg}`;
+    } else if (/429|RESOURCE_EXHAUSTED|quota/i.test(rawMsg)) {
+      safeError =
+        '⚠️ A API do Gemini atingiu temporariamente o limite de requisições por minuto (429). Aguarde 30 segundos e tente novamente.';
+    } else if (/503|UNAVAILABLE|overloaded|timeout|DEADLINE_EXCEEDED/i.test(rawMsg)) {
+      safeError =
+        '⚠️ Os servidores da IA (Gemini) estão temporariamente instáveis/lentos agora. Pode reenviar sua mensagem em alguns segundos?';
+    } else if (/invalid_grant|Token has been expired or revoked/i.test(rawMsg)) {
+      safeError = `⚠️ A conexão com sua conta Google expirou. Reconecte em: ${env.APP_BASE_URL}/auth/google?key=${env.ADMIN_API_KEY}`;
+    }
+
     const errSentIds = await evolution.sendText(msg.senderPhone, safeError).catch((sendErr) => {
       logger.error({ sendErr }, 'Falha ao enviar mensagem de erro no WhatsApp');
       return [] as string[];

@@ -8,7 +8,7 @@ import {
   type ProtectedActionType,
 } from './supabase/repositories.js';
 import { deleteCalendarEvent } from './google/calendar.js';
-import { deleteOrTrashEmail, sendEmail } from './google/gmail.js';
+import { bulkDeleteOrTrashEmails, deleteOrTrashEmail, sendEmail } from './google/gmail.js';
 import { deleteDriveFile } from './google/drive.js';
 import { logger } from '../utils/logger.js';
 
@@ -82,7 +82,7 @@ export async function requestActionConfirmation(params: {
     actionType: params.actionType,
     summary: params.summary,
     payload: params.payload,
-    ttlMinutes: 10,
+    ttlMinutes: 60,
   });
 
   await recordAuditLog({
@@ -108,7 +108,7 @@ export async function executePendingConfirmation(params: {
   if (!pending) {
     return {
       ok: false,
-      message: 'Não encontrei nenhuma ação pendente de confirmação (ou o prazo de 10 minutos expirou).',
+      message: 'Não encontrei nenhuma ação pendente de confirmação (ou o prazo de 60 minutos expirou).',
     };
   }
 
@@ -148,6 +148,19 @@ export async function executePendingConfirmation(params: {
         message = permanent
           ? `✅ E-mail excluído permanentemente.\n${pending.summary}`
           : `✅ E-mail movido para a lixeira do Gmail.\n${pending.summary}`;
+        break;
+      }
+
+      case 'delete_emails_bulk': {
+        const messageIds = Array.isArray(pending.payload.messageIds)
+          ? pending.payload.messageIds.map((id) => String(id))
+          : [];
+        const permanent = Boolean(pending.payload.permanent);
+        const res = await bulkDeleteOrTrashEmails({ messageIds, permanent });
+        resultData = res;
+        message = permanent
+          ? `✅ *${res.count} e-mails* excluídos permanentemente.\n${pending.summary}`
+          : `✅ *${res.count} e-mails* movidos para a lixeira do Gmail em lote.\n${pending.summary}`;
         break;
       }
 

@@ -12,6 +12,7 @@ import {
   listEmails,
   markEmailAsRead,
   readEmail,
+  searchEmailsForBulkAction,
 } from '../google/gmail.js';
 import {
   appendToGoogleDoc,
@@ -216,7 +217,7 @@ export const AGENT_TOOL_DECLARATIONS: FunctionDeclaration[] = [
   {
     name: 'delete_email',
     description:
-      'AÇÃO PROTEGIDA: solicita confirmação explícita antes de mover um e-mail para a lixeira (ou apagar permanentemente).',
+      'AÇÃO PROTEGIDA: solicita confirmação explícita antes de mover UM único e-mail para a lixeira (ou apagar permanentemente). Para apagar VÁRIOS e-mails de uma vez (ex: de um remetente ou período), use SEMPRE delete_emails_bulk.',
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -227,6 +228,30 @@ export const AGENT_TOOL_DECLARATIONS: FunctionDeclaration[] = [
         },
       },
       required: ['messageId'],
+    },
+  },
+  {
+    name: 'delete_emails_bulk',
+    description:
+      'AÇÃO PROTEGIDA EM LOTE: busca até 100 e-mails por query Gmail (ex: "from:recargapay newer_than:30d") e cria UMA ÚNICA confirmação para mover todos para a lixeira de uma só vez. USE SEMPRE esta ferramenta quando o usuário pedir para apagar vários e-mails, limpar um remetente ou apagar e-mails de um período.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        query: {
+          type: Type.STRING,
+          description:
+            'Query de busca Gmail (ex: "RecargaPay newer_than:30d", "from:newsletter@site.com", "category:promotions older_than:30d").',
+        },
+        maxResults: {
+          type: Type.INTEGER,
+          description: 'Máximo de e-mails a incluir no lote (padrão 100, máximo 100).',
+        },
+        permanent: {
+          type: Type.BOOLEAN,
+          description: 'False (padrão) move para lixeira; true exclui permanentemente.',
+        },
+      },
+      required: ['query'],
     },
   },
   {
@@ -607,6 +632,49 @@ export async function executeAgentTool(
           summary,
           instruction:
             'E-mail NÃO apagado ainda. Peça confirmação explícita do usuário antes de executar.',
+        };
+      }
+
+      case 'delete_emails_bulk': {
+        const query = String(args.query ?? '').trim();
+        const permanent = Boolean(args.permanent);
+        const maxResults = args.maxResults ? Number(args.maxResults) : 100;
+
+        if (!query) {
+          return { ok: false, error: 'Informe uma query de busca Gmail para exclusão em lote.' };
+        }
+
+        const found = await searchEmailsForBulkAction({ query, maxResults });
+        if (found.totalFound === 0) {
+          return {
+            ok: true,
+            totalFound: 0,
+            message: `Nenhum e-mail encontrado para a busca "${query}".`,
+          };
+        }
+
+        const mode = permanent ? 'excluir PERMANENTEMENTE' : 'mover para a lixeira';
+        const summary = `${mode} ${found.totalFound} e-mail(s) encontrados para "${query}"`;
+        const pending = await requestActionConfirmation({
+          phoneNumber,
+          actionType: 'delete_emails_bulk',
+          summary,
+          payload: {
+            query,
+            permanent,
+            messageIds: found.messageIds,
+            totalFound: found.totalFound,
+          },
+        });
+
+        return {
+          status: 'pending_confirmation',
+          code: pending.short_code,
+          totalFound: found.totalFound,
+          sample: found.sample,
+          summary,
+          instruction:
+            'E-mails NÃO apagados ainda. Mostre a quantidade total, alguns assuntos de exemplo e peça UMA confirmação ("sim" ou "não") para executar todo o lote de uma vez.',
         };
       }
 

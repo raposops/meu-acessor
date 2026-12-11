@@ -8,9 +8,11 @@ import { normalizePhoneNumber, phoneNumbersMatch } from '../src/config/env.js';
 import { decryptSecret, encryptSecret } from '../src/utils/crypto.js';
 import { parseDirectConfirmationReply } from '../src/services/confirmations.js';
 import {
+  formatForWhatsApp,
   parseEvolutionWebhook,
   splitWhatsAppMessage,
 } from '../src/services/whatsapp/evolution.js';
+import { normalizeHistoryForGemini } from '../src/services/agent/geminiAgent.js';
 import { formatDailyBriefingMessage } from '../src/services/scheduler/dailySummary.js';
 
 describe('Classificação de Compromissos (Fidus Connect vs Pessoal)', () => {
@@ -183,6 +185,28 @@ describe('Evolution API Webhook & Mensagens', () => {
     for (const chunk of chunks) {
       expect(chunk.length).toBeLessThanOrEqual(500);
     }
+  });
+  it('converte Markdown padrão para formatação nativa do WhatsApp preservando blocos de código', () => {
+    const input = '### Título\nTexto com **negrito** e ```**codigo**```';
+    const formatted = formatForWhatsApp(input);
+    expect(formatted).toBe('*Título*\nTexto com *negrito* e ```**codigo**```');
+  });
+
+  it('normaliza histórico do Supabase garantindo alternância estrita user/model para o Gemini', () => {
+    const normalized = normalizeHistoryForGemini([
+      { id: '0', phone_number: '1', role: 'assistant', content: 'solta', whatsapp_message_id: null, media_type: 'text', created_at: '' },
+      { id: '1', phone_number: '1', role: 'user', content: 'pergunta 1', whatsapp_message_id: null, media_type: 'text', created_at: '' },
+      { id: '2', phone_number: '1', role: 'user', content: 'pergunta 2', whatsapp_message_id: null, media_type: 'text', created_at: '' },
+      { id: '3', phone_number: '1', role: 'assistant', content: 'resposta 1', whatsapp_message_id: null, media_type: 'text', created_at: '' },
+      { id: '4', phone_number: '1', role: 'user', content: 'Sim (falhou antes)', whatsapp_message_id: null, media_type: 'text', created_at: '' },
+    ]);
+
+    expect(normalized).toHaveLength(2);
+    expect(normalized[0]?.role).toBe('user');
+    expect(normalized[0]?.parts?.[0]?.text).toContain('pergunta 1');
+    expect(normalized[0]?.parts?.[0]?.text).toContain('pergunta 2');
+    expect(normalized[1]?.role).toBe('model');
+    expect(normalized[1]?.parts?.[0]?.text).toBe('resposta 1');
   });
 });
 

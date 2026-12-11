@@ -3,6 +3,7 @@ import { getEnv } from '../../config/env.js';
 import {
   getRecentConversationMessages,
   listActivePendingConfirmations,
+  type ConversationMessage,
 } from '../supabase/repositories.js';
 import { buildSystemPrompt } from './systemPrompt.js';
 import { AGENT_TOOL_DECLARATIONS, executeAgentTool } from './tools.js';
@@ -18,7 +19,8 @@ export interface AgentTurnInput {
   };
 }
 
-const MAX_TOOL_ITERATIONS = 8;
+const MAX_TOOL_ITERATIONS = 12;
+const FALLBACK_MODELS = ['gemini-flash-latest', 'gemini-3.1-flash-lite'];
 
 let genAiClient: GoogleGenAI | null = null;
 
@@ -29,16 +31,129 @@ function getGenAiClient(): GoogleGenAI {
   return genAiClient;
 }
 
+/**
+ * Normaliza o histórico vindo do Supabase para garantir alternância estrita
+ * entre 'user' e 'model' (exigida pela API Gemini), evitando falhas após turnos com erro.
+ */
+export function normalizeHistoryForGemini(rows: ConversationMessage[]): Content[] {
+  const contents: Content[] = [];
+
+  for (const row of rows) {
+    const text = (row.content ?? '').trim();
+    if (!text) continue;
+
+    const role: 'user' | 'model' = row.role === 'assistant' ? 'model' : 'user';
+    const prev = contents[contents.length - 1];
+
+    // Se o primeiro item for 'model', pula para começar sempre com 'user'
+    if (!prev && role === 'model') {
+      continue;
+    }
+
+    if (prev && prev.role === role && prev.parts?.[0]?.text) {
+      prev.parts[0].text = `${prev.parts[0].text}\n\n${text}`;
+    } else {
+      contents.push({
+        role,
+        parts: [{ text }],
+      });
+    }
+  }
+
+  // Se o histórico terminar com uma mensagem 'user' sem resposta anterior (por falha prévia),
+  // descarta esse 'user' órfão para não misturar com o pedido atual do usuário.
+  while (contents.length > 0 && contents[contents.length - 1]?.role === 'user') {
+    contents.pop();
+  }
+
+  return contents;
+}
+
+function isRetryableGeminiError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  const status = (err as { status?: number } | null)?.status;
+
+  if (status && [429, 500, 502, 503, 504].includes(status)) {
+    return true;
+  }
+
+  return /429|500|502|503|504|UNAVAILABLE|RESOURCE_EXHAUSTED|DEADLINE_EXCEEDED|overloaded|fetch failed|ECONNRESET|ETIMEDOUT|timeout/i.test(
+    msg
+  );
+}
+
+async function generateContentWithRetry(params: {
+  ai: GoogleGenAI;
+  primaryModel: string;
+  contents: Content[];
+  systemInstruction: string;
+}) {
+  const modelsToTry = Array.from(
+    new Set([params.primaryModel, ...FALLBACK_MODELS].filter(Boolean))
+  );
+
+  let lastError: unknown;
+
+  for (const model of modelsToTry) {
+    const maxAttempts = model === params.primaryModel ? 3 : 2;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        return await params.ai.models.generateContent({
+          model,
+          contents: params.contents,
+          config: {
+            systemInstruction: params.systemInstruction,
+            temperature: 0.3,
+            tools: [{ functionDeclarations: AGENT_TOOL_DECLARATIONS }],
+          },
+        });
+      } catch (err) {
+        lastError = err;
+        const retryable = isRetryableGeminiError(err);
+        logger.warn(
+          {
+            model,
+            attempt,
+            maxAttempts,
+            retryable,
+            errMessage: err instanceof Error ? err.message.slice(0, 260) : String(err),
+          },
+          'Falha na chamada à API Gemini'
+        );
+
+        if (!retryable) {
+          // Se o modelo fallback não existir (404), tenta o próximo modelo da lista
+          const status = (err as { status?: number } | null)?.status;
+          if (status === 404) break;
+          throw err;
+        }
+
+        if (attempt < maxAttempts) {
+          const delayMs = attempt * 2000;
+          await new Promise((resolve) => setTimeout(resolve, delayMs));
+        }
+      }
+    }
+  }
+
+  throw lastError;
+}
+
 export async function runGeminiAssistant(input: AgentTurnInput): Promise<string> {
   const env = getEnv();
   const ai = getGenAiClient();
 
-  // Carrega histórico recente do Supabase
+  // Carrega histórico recente do Supabase (excluindo a mensagem atual se já tiver sido salva)
   const historyRows = await getRecentConversationMessages(input.phoneNumber, 14);
-  const contents: Content[] = historyRows.map((row) => ({
-    role: row.role === 'assistant' ? 'model' : 'user',
-    parts: [{ text: row.content }],
-  }));
+  const trimmedRows =
+    historyRows.length > 0 &&
+    historyRows[historyRows.length - 1]?.role === 'user' &&
+    input.text &&
+    historyRows[historyRows.length - 1]?.content.trim() === input.text.trim()
+      ? historyRows.slice(0, -1)
+      : historyRows;
+
+  const contents = normalizeHistoryForGemini(trimmedRows);
 
   // Monta as partes da mensagem atual (texto e/ou mídia nativa como áudio ou imagem)
   const currentParts: Part[] = [];
@@ -88,14 +203,11 @@ export async function runGeminiAssistant(input: AgentTurnInput): Promise<string>
   const systemInstruction = buildSystemPrompt();
 
   for (let iteration = 0; iteration < MAX_TOOL_ITERATIONS; iteration++) {
-    const response = await ai.models.generateContent({
-      model: env.GEMINI_MODEL,
+    const response = await generateContentWithRetry({
+      ai,
+      primaryModel: env.GEMINI_MODEL,
       contents,
-      config: {
-        systemInstruction,
-        temperature: 0.3,
-        tools: [{ functionDeclarations: AGENT_TOOL_DECLARATIONS }],
-      },
+      systemInstruction,
     });
 
     const functionCalls = response.functionCalls;

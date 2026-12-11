@@ -32,6 +32,7 @@ export type ProtectedActionType =
   | 'delete_calendar_event'
   | 'send_email'
   | 'delete_email'
+  | 'delete_emails_bulk'
   | 'delete_drive_file';
 
 export interface PendingConfirmation {
@@ -179,7 +180,7 @@ export async function createPendingConfirmation(params: {
   ttlMinutes?: number;
 }): Promise<PendingConfirmation> {
   const supabase = getSupabase();
-  const ttlMs = (params.ttlMinutes ?? 10) * 60 * 1000;
+  const ttlMs = (params.ttlMinutes ?? 60) * 60 * 1000;
   const expiresAt = new Date(Date.now() + ttlMs).toISOString();
   const shortCode = generateShortCode();
 

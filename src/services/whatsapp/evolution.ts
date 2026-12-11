@@ -122,10 +122,28 @@ export function parseEvolutionWebhook(body: unknown): ParsedEvolutionMessage | n
 }
 
 /**
+ * Converte Markdown padrão (**negrito**, ### Título) para formatação nativa do WhatsApp (*negrito*),
+ * preservando blocos de código cercados por ```.
+ */
+export function formatForWhatsApp(text: string): string {
+  const segments = text.split(/(```[\s\S]*?```)/g);
+  return segments
+    .map((seg, idx) => {
+      // Blocos de código ficam intactos
+      if (idx % 2 === 1) return seg;
+      return seg
+        .replace(/^#{1,6}\s+(.+)$/gm, '*$1*')
+        .replace(/\*\*(.+?)\*\*/g, '*$1*')
+        .replace(/^---+\s*$/gm, '────────────');
+    })
+    .join('');
+}
+
+/**
  * Divide mensagens longas em blocos adequados ao limite visual do WhatsApp.
  */
 export function splitWhatsAppMessage(text: string, maxLength = 3800): string[] {
-  const trimmed = text.trim();
+  const trimmed = formatForWhatsApp(text).trim();
   if (trimmed.length <= maxLength) return [trimmed];
 
   const chunks: string[] = [];
