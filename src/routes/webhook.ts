@@ -28,6 +28,8 @@ function isWebhookSecretValid(req: Request): boolean {
 
 // Cache em memória dos IDs de mensagens enviadas pelo próprio assessor para evitar loop em ALLOW_SELF_CHAT
 const recentOutboundMessageIds = new Set<string>();
+// Deduplicação instantânea em memória para webhooks duplicados em paralelo
+const inFlightMessageIds = new Set<string>();
 
 function rememberOutboundIds(ids: string[]): void {
   for (const id of ids) {
@@ -40,6 +42,7 @@ function rememberOutboundIds(ids: string[]): void {
 }
 
 async function processIncomingMessage(msg: ParsedEvolutionMessage): Promise<void> {
+  const startedAt = Date.now();
   const env = getEnv();
 
   logger.info(
@@ -85,35 +88,47 @@ async function processIncomingMessage(msg: ParsedEvolutionMessage): Promise<void
     return;
   }
 
-  // Deduplicação contra reenvios do webhook da Evolution API
-  const alreadyProcessed = await hasProcessedMessage(msg.messageId);
-  if (alreadyProcessed) {
-    logger.debug({ messageId: msg.messageId }, 'Mensagem já processada anteriormente');
-    return;
-  }
-
-  const evolution = new EvolutionApiClient();
-
   if (msg.mediaType === 'unsupported') {
     logger.debug({ messageId: msg.messageId }, 'Tipo de mensagem não suportado ignorado');
     return;
   }
 
-  await evolution.sendTypingPresence(msg.senderPhone);
+  // Deduplicação rápida em memória contra reenvios simultâneos do webhook
+  if (inFlightMessageIds.has(msg.messageId)) {
+    logger.debug({ messageId: msg.messageId }, 'Mensagem já em processamento');
+    return;
+  }
+  inFlightMessageIds.add(msg.messageId);
+
+  const evolution = new EvolutionApiClient();
+  let stopTyping: (() => void) | null = null;
 
   try {
+    // Deduplicação persistente contra reenvios do webhook da Evolution API
+    const alreadyProcessed = await hasProcessedMessage(msg.messageId);
+    if (alreadyProcessed) {
+      logger.debug({ messageId: msg.messageId }, 'Mensagem já processada anteriormente');
+      return;
+    }
+
+    // Inicia indicador contínuo de "digitando..." em background (sem bloquear 4s na Evolution API)
+    stopTyping = evolution.startTypingLoop(msg.senderPhone);
+
     // 1. Intercepta confirmações diretas ("sim", "confirmo", "não", "cancelar")
     if (msg.mediaType === 'text' && msg.text) {
       const confirmationResult = await tryHandleDirectConfirmation(msg.senderPhone, msg.text);
       if (confirmationResult.handled && confirmationResult.reply) {
-        await saveConversationMessage({
-          phoneNumber: msg.senderPhone,
-          role: 'user',
-          content: msg.text,
-          whatsappMessageId: msg.messageId,
-          mediaType: 'text',
-        });
-        const sentIds = await evolution.sendText(msg.senderPhone, confirmationResult.reply);
+        stopTyping();
+        const [sentIds] = await Promise.all([
+          evolution.sendText(msg.senderPhone, confirmationResult.reply),
+          saveConversationMessage({
+            phoneNumber: msg.senderPhone,
+            role: 'user',
+            content: msg.text,
+            whatsappMessageId: msg.messageId,
+            mediaType: 'text',
+          }),
+        ]);
         rememberOutboundIds(sentIds);
         await saveConversationMessage({
           phoneNumber: msg.senderPhone,
@@ -122,9 +137,28 @@ async function processIncomingMessage(msg: ParsedEvolutionMessage): Promise<void
           whatsappMessageId: sentIds[0] ?? null,
           mediaType: 'text',
         });
+        logger.info(
+          { messageId: msg.messageId, totalMs: Date.now() - startedAt, path: 'direct_confirmation' },
+          '✅ Confirmação direta respondida'
+        );
         return;
       }
     }
+
+    const storedUserText =
+      msg.text ||
+      (msg.mediaType === 'audio'
+        ? '[Áudio enviado pelo usuário]'
+        : `[${msg.mediaType} enviado pelo usuário]`);
+
+    // Persiste mensagem do usuário em paralelo ao download de mídia / execução do agente
+    const saveUserPromise = saveConversationMessage({
+      phoneNumber: msg.senderPhone,
+      role: 'user',
+      content: storedUserText,
+      whatsappMessageId: msg.messageId,
+      mediaType: msg.mediaType,
+    });
 
     // 2. Baixa mídia se for áudio, imagem ou documento
     let mediaPayload:
@@ -140,30 +174,31 @@ async function processIncomingMessage(msg: ParsedEvolutionMessage): Promise<void
       };
     }
 
-    // Salva a mensagem recebida antes de chamar o agente (garante idempotência)
-    const storedUserText =
-      msg.text ||
-      (msg.mediaType === 'audio'
-        ? '[Áudio enviado pelo usuário]'
-        : `[${msg.mediaType} enviado pelo usuário]`);
+    // 3. Executa o agente Gemini com ferramentas Google Workspace (em paralelo à gravação da msg do usuário)
+    const [reply] = await Promise.all([
+      runGeminiAssistant({
+        phoneNumber: msg.senderPhone,
+        text: msg.text || undefined,
+        currentWhatsappMessageId: msg.messageId,
+        media: mediaPayload,
+      }),
+      saveUserPromise,
+    ]);
 
-    await saveConversationMessage({
-      phoneNumber: msg.senderPhone,
-      role: 'user',
-      content: storedUserText,
-      whatsappMessageId: msg.messageId,
-      mediaType: msg.mediaType,
-    });
-
-    // 3. Executa o agente Gemini com ferramentas Google Workspace
-    const reply = await runGeminiAssistant({
-      phoneNumber: msg.senderPhone,
-      text: msg.text || undefined,
-      media: mediaPayload,
-    });
-
+    stopTyping();
+    const sendStart = Date.now();
     const sentIds = await evolution.sendText(msg.senderPhone, reply);
     rememberOutboundIds(sentIds);
+
+    logger.info(
+      {
+        messageId: msg.messageId,
+        mediaType: msg.mediaType,
+        sendMs: Date.now() - sendStart,
+        totalMs: Date.now() - startedAt,
+      },
+      '✅ Resposta enviada no WhatsApp'
+    );
 
     await saveConversationMessage({
       phoneNumber: msg.senderPhone,
@@ -173,13 +208,19 @@ async function processIncomingMessage(msg: ParsedEvolutionMessage): Promise<void
       mediaType: 'text',
     });
   } catch (err) {
+    stopTyping?.();
     const rawMsg = err instanceof Error ? err.message : String(err);
     logger.error(
-      { err, messageId: msg.messageId, senderPhone: msg.senderPhone },
+      {
+        err,
+        messageId: msg.messageId,
+        senderPhone: msg.senderPhone,
+        totalMs: Date.now() - startedAt,
+      },
       'Erro ao processar mensagem WhatsApp'
     );
 
-    await recordAuditLog({
+    void recordAuditLog({
       phoneNumber: msg.senderPhone,
       toolName: 'agent_runtime',
       argumentsObj: { messageId: msg.messageId, mediaType: msg.mediaType },
@@ -195,7 +236,7 @@ async function processIncomingMessage(msg: ParsedEvolutionMessage): Promise<void
     } else if (/429|RESOURCE_EXHAUSTED|quota/i.test(rawMsg)) {
       safeError =
         '⚠️ A API do Gemini atingiu temporariamente o limite de requisições por minuto (429). Aguarde 30 segundos e tente novamente.';
-    } else if (/503|UNAVAILABLE|overloaded|timeout|DEADLINE_EXCEEDED/i.test(rawMsg)) {
+    } else if (/503|UNAVAILABLE|overloaded|timeout|TimeoutError|AbortError|DEADLINE_EXCEEDED/i.test(rawMsg)) {
       safeError =
         '⚠️ Os servidores da IA (Gemini) estão temporariamente instáveis/lentos agora. Pode reenviar sua mensagem em alguns segundos?';
     } else if (/invalid_grant|Token has been expired or revoked/i.test(rawMsg)) {
@@ -207,6 +248,9 @@ async function processIncomingMessage(msg: ParsedEvolutionMessage): Promise<void
       return [] as string[];
     });
     rememberOutboundIds(errSentIds);
+  } finally {
+    stopTyping?.();
+    inFlightMessageIds.delete(msg.messageId);
   }
 }
 

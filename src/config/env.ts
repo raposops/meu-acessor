@@ -40,6 +40,9 @@ const envSchema = z.object({
 
   GEMINI_API_KEY: z.string().min(1, 'GEMINI_API_KEY é obrigatório'),
   GEMINI_MODEL: z.string().min(1).default('gemini-3.5-flash'),
+  GEMINI_THINKING_MODE: z.enum(['off', 'minimal', 'low', 'medium']).default('minimal'),
+  GEMINI_TIMEOUT_MS: z.coerce.number().int().positive().default(25000),
+  GEMINI_HISTORY_LIMIT: z.coerce.number().int().min(2).max(30).default(10),
 
   SUPABASE_URL: z.string().url('SUPABASE_URL deve ser uma URL válida'),
   SUPABASE_SERVICE_ROLE_KEY: z.string().min(1, 'SUPABASE_SERVICE_ROLE_KEY é obrigatório'),

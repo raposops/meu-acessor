@@ -85,7 +85,7 @@ export async function requestActionConfirmation(params: {
     ttlMinutes: 60,
   });
 
-  await recordAuditLog({
+  void recordAuditLog({
     phoneNumber: params.phoneNumber,
     toolName: params.actionType,
     argumentsObj: params.payload,
@@ -184,7 +184,7 @@ export async function executePendingConfirmation(params: {
       resultSummary: message,
     });
 
-    await recordAuditLog({
+    void recordAuditLog({
       phoneNumber: params.phoneNumber,
       toolName: pending.action_type,
       argumentsObj: pending.payload,
@@ -203,7 +203,7 @@ export async function executePendingConfirmation(params: {
       resultSummary: errMsg,
     });
 
-    await recordAuditLog({
+    void recordAuditLog({
       phoneNumber: params.phoneNumber,
       toolName: pending.action_type,
       argumentsObj: pending.payload,
@@ -236,7 +236,7 @@ export async function cancelPendingConfirmation(params: {
     resultSummary: 'Cancelado pelo usuário',
   });
 
-  await recordAuditLog({
+  void recordAuditLog({
     phoneNumber: params.phoneNumber,
     toolName: pending.action_type,
     argumentsObj: pending.payload,

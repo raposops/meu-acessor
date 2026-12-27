@@ -206,19 +206,35 @@ export async function createPendingConfirmation(params: {
   return data as PendingConfirmation;
 }
 
+// Controle em memória de expiração de confirmações para evitar UPDATE redundante a cada turno
+const lastExpirationSweepByPhone = new Map<string, number>();
+const EXPIRATION_SWEEP_INTERVAL_MS = 5 * 60 * 1000;
+
 export async function listActivePendingConfirmations(
   phoneNumber: string
 ): Promise<PendingConfirmation[]> {
   const supabase = getSupabase();
-  const nowIso = new Date().toISOString();
+  const now = Date.now();
+  const nowIso = new Date(now).toISOString();
 
-  // Expira confirmações vencidas automaticamente
-  await supabase
-    .from('pending_confirmations')
-    .update({ status: 'expired', resolved_at: nowIso })
-    .eq('phone_number', phoneNumber)
-    .eq('status', 'pending')
-    .lt('expires_at', nowIso);
+  // Faz limpeza de confirmações vencidas em background (no máximo 1x a cada 5 min por número),
+  // pois o SELECT abaixo já filtra por expires_at >= nowIso.
+  const lastSweep = lastExpirationSweepByPhone.get(phoneNumber) ?? 0;
+  if (now - lastSweep > EXPIRATION_SWEEP_INTERVAL_MS) {
+    lastExpirationSweepByPhone.set(phoneNumber, now);
+    void (async () => {
+      try {
+        await supabase
+          .from('pending_confirmations')
+          .update({ status: 'expired', resolved_at: nowIso })
+          .eq('phone_number', phoneNumber)
+          .eq('status', 'pending')
+          .lt('expires_at', nowIso);
+      } catch (sweepErr) {
+        logger.debug({ sweepErr }, 'Falha não crítica ao expirar confirmações antigas');
+      }
+    })();
+  }
 
   const { data, error } = await supabase
     .from('pending_confirmations')
@@ -286,16 +302,20 @@ export async function recordAuditLog(params: {
   status: 'success' | 'pending_confirmation' | 'error' | 'blocked';
   resultSummary?: string;
 }): Promise<void> {
-  const supabase = getSupabase();
-  const { error } = await supabase.from('audit_logs').insert({
-    phone_number: params.phoneNumber,
-    tool_name: params.toolName,
-    arguments: params.argumentsObj ?? {},
-    status: params.status,
-    result_summary: params.resultSummary?.slice(0, 1000) ?? null,
-  });
+  try {
+    const supabase = getSupabase();
+    const { error } = await supabase.from('audit_logs').insert({
+      phone_number: params.phoneNumber,
+      tool_name: params.toolName,
+      arguments: params.argumentsObj ?? {},
+      status: params.status,
+      result_summary: params.resultSummary?.slice(0, 1000) ?? null,
+    });
 
-  if (error) {
-    logger.warn({ error }, 'Falha ao gravar audit_log no Supabase');
+    if (error) {
+      logger.warn({ error }, 'Falha ao gravar audit_log no Supabase');
+    }
+  } catch (err) {
+    logger.warn({ err }, 'Exceção ao gravar audit_log no Supabase');
   }
 }

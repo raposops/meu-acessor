@@ -426,7 +426,15 @@ export async function executeAgentTool(
   context: { phoneNumber: string }
 ): Promise<Record<string, unknown>> {
   const { phoneNumber } = context;
+  const startedAt = Date.now();
   logger.info({ toolName, phoneNumber }, 'Executando ferramenta do assessor');
+
+  const logDone = (extra?: Record<string, unknown>) => {
+    logger.info(
+      { toolName, durationMs: Date.now() - startedAt, ...extra },
+      'Ferramenta concluída'
+    );
+  };
 
   try {
     switch (toolName) {
@@ -438,13 +446,14 @@ export async function executeAgentTool(
           category: args.category ? String(args.category) : undefined,
           query: args.query ? String(args.query) : undefined,
         });
-        await recordAuditLog({
+        void recordAuditLog({
           phoneNumber,
           toolName,
           argumentsObj: args,
           status: 'success',
           resultSummary: `${events.length} eventos encontrados`,
         });
+        logDone({ count: events.length });
         return { ok: true, count: events.length, events };
       }
 
@@ -453,13 +462,14 @@ export async function executeAgentTool(
           startIso: String(args.startIso),
           endIso: String(args.endIso),
         });
-        await recordAuditLog({
+        void recordAuditLog({
           phoneNumber,
           toolName,
           argumentsObj: args,
           status: 'success',
           resultSummary: res.available ? 'Horário livre' : `${res.conflicts.length} conflito(s)`,
         });
+        logDone({ available: res.available });
         return { ok: true, ...res };
       }
 
@@ -476,13 +486,14 @@ export async function executeAgentTool(
             : undefined,
           createMeetLink: Boolean(args.createMeetLink),
         });
-        await recordAuditLog({
+        void recordAuditLog({
           phoneNumber,
           toolName,
           argumentsObj: args,
           status: 'success',
           resultSummary: `Criado: ${created.summary} (${created.categoryLabel})`,
         });
+        logDone();
         return { ok: true, event: created };
       }
 
@@ -499,13 +510,14 @@ export async function executeAgentTool(
             ? args.attendees.map((a) => String(a))
             : undefined,
         });
-        await recordAuditLog({
+        void recordAuditLog({
           phoneNumber,
           toolName,
           argumentsObj: args,
           status: 'success',
           resultSummary: `Atualizado: ${updated.summary}`,
         });
+        logDone();
         return { ok: true, event: updated };
       }
 
@@ -535,25 +547,27 @@ export async function executeAgentTool(
           unreadOnly: Boolean(args.unreadOnly),
           maxResults: args.maxResults ? Number(args.maxResults) : undefined,
         });
-        await recordAuditLog({
+        void recordAuditLog({
           phoneNumber,
           toolName,
           argumentsObj: args,
           status: 'success',
           resultSummary: `${emails.length} e-mails listados`,
         });
+        logDone({ count: emails.length });
         return { ok: true, count: emails.length, emails };
       }
 
       case 'read_email': {
         const email = await readEmail(String(args.messageId));
-        await recordAuditLog({
+        void recordAuditLog({
           phoneNumber,
           toolName,
           argumentsObj: args,
           status: 'success',
           resultSummary: `Lido: ${email.subject}`,
         });
+        logDone();
         return { ok: true, email };
       }
 
@@ -565,13 +579,14 @@ export async function executeAgentTool(
           cc: args.cc ? String(args.cc) : undefined,
           attachmentFileId: args.attachmentFileId ? String(args.attachmentFileId) : undefined,
         });
-        await recordAuditLog({
+        void recordAuditLog({
           phoneNumber,
           toolName,
           argumentsObj: { to: args.to, subject: args.subject },
           status: 'success',
           resultSummary: `Rascunho criado: ${draft.draftId}`,
         });
+        logDone();
         return { ok: true, draft };
       }
 
@@ -686,13 +701,14 @@ export async function executeAgentTool(
         } else {
           await markEmailAsRead(messageId);
         }
-        await recordAuditLog({
+        void recordAuditLog({
           phoneNumber,
           toolName,
           argumentsObj: args,
           status: 'success',
           resultSummary: `E-mail ${messageId}: ${action}`,
         });
+        logDone();
         return { ok: true, messageId, action };
       }
 
@@ -704,18 +720,20 @@ export async function executeAgentTool(
           folderId: args.folderId ? String(args.folderId) : undefined,
           folderName: args.folderName ? String(args.folderName) : undefined,
         });
-        await recordAuditLog({
+        void recordAuditLog({
           phoneNumber,
           toolName,
           argumentsObj: { title: args.title, folderName: args.folderName },
           status: 'success',
           resultSummary: `Google Doc criado: ${doc.documentId}`,
         });
+        logDone();
         return { ok: true, document: doc };
       }
 
       case 'read_google_doc': {
         const doc = await readGoogleDoc(String(args.documentId));
+        logDone();
         return { ok: true, document: doc };
       }
 
@@ -724,13 +742,14 @@ export async function executeAgentTool(
           documentId: String(args.documentId),
           text: String(args.text),
         });
-        await recordAuditLog({
+        void recordAuditLog({
           phoneNumber,
           toolName,
           argumentsObj: { documentId: args.documentId },
           status: 'success',
           resultSummary: `Texto adicionado ao doc ${res.documentId}`,
         });
+        logDone();
         return { ok: true, ...res };
       }
 
@@ -741,6 +760,7 @@ export async function executeAgentTool(
           folderId: args.folderId ? String(args.folderId) : undefined,
           maxResults: args.maxResults ? Number(args.maxResults) : undefined,
         });
+        logDone({ count: files.length });
         return { ok: true, count: files.length, files };
       }
 
@@ -749,13 +769,14 @@ export async function executeAgentTool(
           name: String(args.name),
           parentFolderId: args.parentFolderId ? String(args.parentFolderId) : undefined,
         });
-        await recordAuditLog({
+        void recordAuditLog({
           phoneNumber,
           toolName,
           argumentsObj: args,
           status: 'success',
           resultSummary: `Pasta pronta: ${folder.name} (${folder.id})`,
         });
+        logDone();
         return { ok: true, folder };
       }
 
@@ -766,13 +787,14 @@ export async function executeAgentTool(
           mimeType: args.mimeType ? String(args.mimeType) : undefined,
           folderName: args.folderName ? String(args.folderName) : undefined,
         });
-        await recordAuditLog({
+        void recordAuditLog({
           phoneNumber,
           toolName,
           argumentsObj: { name: args.name, folderName: args.folderName },
           status: 'success',
           resultSummary: `Arquivo criado no Drive: ${file.name}`,
         });
+        logDone();
         return { ok: true, file };
       }
 
@@ -782,13 +804,14 @@ export async function executeAgentTool(
           targetFolderId: args.targetFolderId ? String(args.targetFolderId) : undefined,
           targetFolderName: args.targetFolderName ? String(args.targetFolderName) : undefined,
         });
-        await recordAuditLog({
+        void recordAuditLog({
           phoneNumber,
           toolName,
           argumentsObj: args,
           status: 'success',
           resultSummary: `Arquivo movido: ${moved.name}`,
         });
+        logDone();
         return { ok: true, file: moved };
       }
 
@@ -847,8 +870,11 @@ export async function executeAgentTool(
     }
   } catch (err) {
     const errMsg = err instanceof Error ? err.message : String(err);
-    logger.error({ err, toolName }, 'Erro ao executar ferramenta do assessor');
-    await recordAuditLog({
+    logger.error(
+      { err, toolName, durationMs: Date.now() - startedAt },
+      'Erro ao executar ferramenta do assessor'
+    );
+    void recordAuditLog({
       phoneNumber,
       toolName,
       argumentsObj: args,

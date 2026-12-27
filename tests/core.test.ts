@@ -12,7 +12,10 @@ import {
   parseEvolutionWebhook,
   splitWhatsAppMessage,
 } from '../src/services/whatsapp/evolution.js';
-import { normalizeHistoryForGemini } from '../src/services/agent/geminiAgent.js';
+import {
+  buildThinkingConfig,
+  normalizeHistoryForGemini,
+} from '../src/services/agent/geminiAgent.js';
 import { formatDailyBriefingMessage } from '../src/services/scheduler/dailySummary.js';
 
 describe('Classificação de Compromissos (Fidus Connect vs Pessoal)', () => {
@@ -207,6 +210,39 @@ describe('Evolution API Webhook & Mensagens', () => {
     expect(normalized[0]?.parts?.[0]?.text).toContain('pergunta 2');
     expect(normalized[1]?.role).toBe('model');
     expect(normalized[1]?.parts?.[0]?.text).toBe('resposta 1');
+  });
+
+  it('compacta mensagens antigas longas no histórico mantendo turnos recentes intactos', () => {
+    const veryLong = 'A'.repeat(2500);
+    const normalized = normalizeHistoryForGemini([
+      { id: '1', phone_number: '1', role: 'user', content: 'resumo antigo', whatsapp_message_id: null, media_type: 'text', created_at: '' },
+      { id: '2', phone_number: '1', role: 'assistant', content: veryLong, whatsapp_message_id: null, media_type: 'text', created_at: '' },
+      { id: '3', phone_number: '1', role: 'user', content: 'turno recente 1', whatsapp_message_id: null, media_type: 'text', created_at: '' },
+      { id: '4', phone_number: '1', role: 'assistant', content: 'ok 1', whatsapp_message_id: null, media_type: 'text', created_at: '' },
+      { id: '5', phone_number: '1', role: 'user', content: 'turno recente 2', whatsapp_message_id: null, media_type: 'text', created_at: '' },
+      { id: '6', phone_number: '1', role: 'assistant', content: veryLong, whatsapp_message_id: null, media_type: 'text', created_at: '' },
+    ]);
+
+    expect(normalized).toHaveLength(6);
+    expect(normalized[1]?.parts?.[0]?.text).toContain('[truncado]');
+    expect((normalized[1]?.parts?.[0]?.text ?? '').length).toBeLessThan(1300);
+    expect(normalized[5]?.parts?.[0]?.text).toBe(veryLong);
+  });
+
+  it('configura thinkingConfig compatível por família de modelo Gemini', () => {
+    expect(buildThinkingConfig('gemini-3.5-flash', 'minimal')).toEqual({
+      thinkingLevel: 'MINIMAL',
+    });
+    expect(buildThinkingConfig('gemini-3.1-flash-lite', 'low')).toEqual({
+      thinkingLevel: 'LOW',
+    });
+    expect(buildThinkingConfig('gemini-2.5-flash', 'minimal')).toEqual({
+      thinkingBudget: 0,
+    });
+    expect(buildThinkingConfig('gemini-flash-latest', 'low')).toEqual({
+      thinkingBudget: 512,
+    });
+    expect(buildThinkingConfig('gemini-2.0-flash', 'minimal')).toBeUndefined();
   });
 });
 

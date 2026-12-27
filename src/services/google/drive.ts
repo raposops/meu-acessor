@@ -71,10 +71,19 @@ export async function getDriveFileMetadata(fileId: string): Promise<DriveFileInf
   };
 }
 
+const DRIVE_FOLDER_CACHE_TTL_MS = 10 * 60 * 1000;
+const driveFolderCache = new Map<string, { info: DriveFileInfo; cachedAt: number }>();
+
 export async function findOrCreateDriveFolder(params: {
   name: string;
   parentFolderId?: string;
 }): Promise<DriveFileInfo> {
+  const cacheKey = `${params.parentFolderId ?? 'root'}::${params.name.trim().toLowerCase()}`;
+  const cached = driveFolderCache.get(cacheKey);
+  if (cached && Date.now() - cached.cachedAt < DRIVE_FOLDER_CACHE_TTL_MS) {
+    return cached.info;
+  }
+
   const auth = await getAuthenticatedGoogleClient();
   const drive = google.drive({ version: 'v3', auth });
 
@@ -96,7 +105,7 @@ export async function findOrCreateDriveFolder(params: {
 
   const found = existing.data.files?.[0];
   if (found?.id) {
-    return {
+    const info: DriveFileInfo = {
       id: found.id,
       name: found.name ?? params.name,
       mimeType: found.mimeType ?? 'application/vnd.google-apps.folder',
@@ -104,6 +113,8 @@ export async function findOrCreateDriveFolder(params: {
       modifiedTime: found.modifiedTime ?? null,
       parents: found.parents ?? [],
     };
+    driveFolderCache.set(cacheKey, { info, cachedAt: Date.now() });
+    return info;
   }
 
   const created = await drive.files.create({
@@ -116,7 +127,7 @@ export async function findOrCreateDriveFolder(params: {
   });
 
   const f = created.data;
-  return {
+  const info: DriveFileInfo = {
     id: f.id ?? '',
     name: f.name ?? params.name,
     mimeType: f.mimeType ?? 'application/vnd.google-apps.folder',
@@ -124,6 +135,8 @@ export async function findOrCreateDriveFolder(params: {
     modifiedTime: f.modifiedTime ?? null,
     parents: f.parents ?? [],
   };
+  driveFolderCache.set(cacheKey, { info, cachedAt: Date.now() });
+  return info;
 }
 
 export async function createDriveTextFile(params: {
@@ -222,6 +235,13 @@ export async function deleteDriveFile(params: {
       fileId: params.fileId,
       requestBody: { trashed: true },
     });
+  }
+
+  // Limpa cache caso o arquivo apagado seja uma pasta
+  for (const [key, entry] of driveFolderCache.entries()) {
+    if (entry.info.id === params.fileId) {
+      driveFolderCache.delete(key);
+    }
   }
 
   return { fileId: params.fileId, permanent: Boolean(params.permanent) };

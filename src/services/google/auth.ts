@@ -95,6 +95,8 @@ export async function handleGoogleAuthCallback(code: string): Promise<{
     encrypted: encAccess.encrypted,
   });
 
+  invalidateGoogleClientCache();
+
   logger.info({ email }, 'Conta Google conectada e tokens salvos no Supabase');
 
   return {
@@ -119,10 +121,24 @@ export async function getGoogleConnectionStatus(): Promise<{
   };
 }
 
+const GOOGLE_CLIENT_CACHE_TTL_MS = 5 * 60 * 1000;
+let cachedGoogleClient: GoogleOAuth2Client | null = null;
+let cachedGoogleClientAt = 0;
+
+export function invalidateGoogleClientCache(): void {
+  cachedGoogleClient = null;
+  cachedGoogleClientAt = 0;
+}
+
 /**
- * Retorna um OAuth2Client autenticado com renovação automática persistida no Supabase.
+ * Retorna um OAuth2Client autenticado com cache em memória (evita consultar o Supabase
+ * em toda chamada Google) e renovação automática persistida no Supabase.
  */
 export async function getAuthenticatedGoogleClient(): Promise<GoogleOAuth2Client> {
+  if (cachedGoogleClient && Date.now() - cachedGoogleClientAt < GOOGLE_CLIENT_CACHE_TTL_MS) {
+    return cachedGoogleClient;
+  }
+
   const env = getEnv();
   const record = await getGoogleTokensRecord();
 
@@ -132,41 +148,49 @@ export async function getAuthenticatedGoogleClient(): Promise<GoogleOAuth2Client
     );
   }
 
-  const accessToken = decryptSecret(
+  let currentAccessToken = decryptSecret(
     record.access_token,
     record.encrypted,
     env.TOKEN_ENCRYPTION_KEY
   );
-  const refreshToken = decryptSecret(
+  let currentRefreshToken = decryptSecret(
     record.refresh_token,
     record.encrypted,
     env.TOKEN_ENCRYPTION_KEY
   );
+  let currentScope = record.scope;
+  let currentTokenType = record.token_type;
+  let currentExpiryDate = record.expiry_date;
 
   const client = createBaseOAuth2Client();
   client.setCredentials({
-    access_token: accessToken,
-    refresh_token: refreshToken,
-    scope: record.scope ?? undefined,
-    token_type: record.token_type ?? 'Bearer',
-    expiry_date: record.expiry_date ?? undefined,
+    access_token: currentAccessToken,
+    refresh_token: currentRefreshToken,
+    scope: currentScope ?? undefined,
+    token_type: currentTokenType ?? 'Bearer',
+    expiry_date: currentExpiryDate ?? undefined,
   });
 
   // Sempre que o Google renovar o access_token automaticamente, persiste no Supabase
   client.on('tokens', async (newTokens) => {
     try {
-      const nextAccess = newTokens.access_token ?? accessToken;
-      const nextRefresh = newTokens.refresh_token ?? refreshToken;
-      const encAccess = encryptSecret(nextAccess, env.TOKEN_ENCRYPTION_KEY);
-      const encRefresh = encryptSecret(nextRefresh, env.TOKEN_ENCRYPTION_KEY);
+      currentAccessToken = newTokens.access_token ?? currentAccessToken;
+      currentRefreshToken = newTokens.refresh_token ?? currentRefreshToken;
+      currentScope = newTokens.scope ?? currentScope;
+      currentTokenType = newTokens.token_type ?? currentTokenType;
+      currentExpiryDate = newTokens.expiry_date ?? currentExpiryDate;
+      cachedGoogleClientAt = Date.now();
+
+      const encAccess = encryptSecret(currentAccessToken, env.TOKEN_ENCRYPTION_KEY);
+      const encRefresh = encryptSecret(currentRefreshToken, env.TOKEN_ENCRYPTION_KEY);
 
       await upsertGoogleTokensRecord({
         email: record.email,
         access_token: encAccess.value,
         refresh_token: encRefresh.value,
-        scope: newTokens.scope ?? record.scope,
-        token_type: newTokens.token_type ?? record.token_type,
-        expiry_date: newTokens.expiry_date ?? record.expiry_date,
+        scope: currentScope,
+        token_type: currentTokenType,
+        expiry_date: currentExpiryDate,
         encrypted: encAccess.encrypted,
       });
       logger.debug('Google access_token renovado e atualizado no Supabase');
@@ -175,5 +199,7 @@ export async function getAuthenticatedGoogleClient(): Promise<GoogleOAuth2Client
     }
   });
 
+  cachedGoogleClient = client;
+  cachedGoogleClientAt = Date.now();
   return client;
 }

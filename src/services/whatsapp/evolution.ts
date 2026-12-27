@@ -187,7 +187,11 @@ export class EvolutionApiClient {
     this.instanceName = config?.instanceName ?? env.EVOLUTION_INSTANCE_NAME;
   }
 
-  private async request<T>(path: string, body: Record<string, unknown>): Promise<T> {
+  private async request<T>(
+    path: string,
+    body: Record<string, unknown>,
+    timeoutMs = 15000
+  ): Promise<T> {
     const url = `${this.baseUrl}${path}`;
     const response = await fetch(url, {
       method: 'POST',
@@ -196,6 +200,7 @@ export class EvolutionApiClient {
         apikey: this.apiKey,
       },
       body: JSON.stringify(body),
+      signal: AbortSignal.timeout(timeoutMs),
     });
 
     if (!response.ok) {
@@ -217,7 +222,6 @@ export class EvolutionApiClient {
         {
           number: cleanNumber,
           text: chunk,
-          delay: 400,
         }
       );
       if (resp?.key?.id) {
@@ -228,17 +232,53 @@ export class EvolutionApiClient {
     return sentIds;
   }
 
-  async sendTypingPresence(number: string, durationMs = 4000): Promise<void> {
+  async sendTypingPresence(number: string, durationMs = 4500): Promise<void> {
     try {
       const cleanNumber = normalizePhoneNumber(number);
-      await this.request(`/chat/sendPresence/${encodeURIComponent(this.instanceName)}`, {
-        number: cleanNumber,
-        presence: 'composing',
-        delay: durationMs,
-      });
+      await this.request(
+        `/chat/sendPresence/${encodeURIComponent(this.instanceName)}`,
+        {
+          number: cleanNumber,
+          presence: 'composing',
+          delay: durationMs,
+        },
+        durationMs + 5000
+      );
     } catch (err) {
       logger.debug({ err }, 'Falha não crítica ao enviar presença de digitação');
     }
+  }
+
+  /**
+   * Inicia indicador contínuo de "digitando..." em background (sem bloquear o fluxo)
+   * e retorna uma função para encerrar o loop assim que a resposta estiver pronta.
+   */
+  startTypingLoop(number: string, intervalMs = 4500): () => void {
+    let active = true;
+    let ticks = 0;
+    const maxTicks = 20; // limite de segurança (~90s)
+
+    const sendOnce = () => {
+      if (!active) return;
+      ticks += 1;
+      if (ticks > maxTicks) {
+        stop();
+        return;
+      }
+      void this.sendTypingPresence(number, intervalMs);
+    };
+
+    const timer = setInterval(sendOnce, intervalMs);
+    timer.unref?.();
+    sendOnce();
+
+    const stop = () => {
+      if (!active) return;
+      active = false;
+      clearInterval(timer);
+    };
+
+    return stop;
   }
 
   async getBase64FromMediaMessage(
